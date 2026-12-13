@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anytls/sing-anytls/internal/pipe"
@@ -23,6 +24,7 @@ type Stream struct {
 	dieOnce sync.Once
 	dieHook func()
 	dieErr  error
+	closed  atomic.Bool
 
 	reportOnce sync.Once
 }
@@ -40,7 +42,7 @@ func newStream(id uint32, sess *Session) *Stream {
 // Read implements net.Conn
 func (s *Stream) Read(b []byte) (n int, err error) {
 	n, err = s.pipeR.Read(b)
-	if n == 0 && s.dieErr != nil {
+	if n == 0 && s.closed.Load() {
 		err = s.dieErr
 	}
 	return
@@ -53,7 +55,7 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
-	if s.dieErr != nil {
+	if s.closed.Load() {
 		return 0, s.dieErr
 	}
 	n, err = s.sess.writeDataFrame(s.id, b)
@@ -70,6 +72,7 @@ func (s *Stream) closeLocally() {
 	var once bool
 	s.dieOnce.Do(func() {
 		s.dieErr = net.ErrClosed
+		s.closed.Store(true)
 		s.pipeR.Close()
 		once = true
 	})
@@ -85,6 +88,7 @@ func (s *Stream) closeWithError(err error) error {
 	var once bool
 	s.dieOnce.Do(func() {
 		s.dieErr = err
+		s.closed.Store(true)
 		s.pipeR.Close()
 		once = true
 	})
@@ -140,7 +144,7 @@ func (s *Stream) HandshakeFailure(err error) error {
 	s.reportOnce.Do(func() {
 		once = true
 	})
-	if once && err != nil && s.sess.peerVersion >= 2 {
+	if once && err != nil && s.sess.peerVersion.Load() >= 2 {
 		f := newFrame(cmdSYNACK, s.id)
 		f.data = []byte(err.Error())
 		if _, err := s.sess.writeControlFrame(f); err != nil {
@@ -156,10 +160,24 @@ func (s *Stream) HandshakeSuccess() error {
 	s.reportOnce.Do(func() {
 		once = true
 	})
-	if once && s.sess.peerVersion >= 2 {
+	if once && s.sess.peerVersion.Load() >= 2 {
 		if _, err := s.sess.writeControlFrame(newFrame(cmdSYNACK, s.id)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+var copyBuffers = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
+
+// WriteTo reuses the fallback io.Copy buffer. Hide WriteTo on the source
+// to prevent recursion and preserve the destination's ReaderFrom fast path.
+func (s *Stream) WriteTo(dst io.Writer) (int64, error) {
+	reader := struct{ io.Reader }{s}
+	if rf, ok := dst.(io.ReaderFrom); ok {
+		return rf.ReadFrom(reader)
+	}
+	scratch := copyBuffers.Get().(*[32 * 1024]byte)
+	defer copyBuffers.Put(scratch)
+	return io.CopyBuffer(dst, reader, scratch[:])
 }

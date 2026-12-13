@@ -17,6 +17,9 @@ import (
 )
 
 type ClientConfig struct {
+	// ClientMetadata overrides the settings client field. Nil uses the
+	// library version, while an explicit empty string sends an empty field.
+	ClientMetadata           *string
 	Password                 string
 	IdleSessionCheckInterval time.Duration
 	IdleSessionTimeout       time.Duration
@@ -41,7 +44,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	}
 	// Initialize the padding state of this client
 	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &c.padding)
-	c.sessionClient = session.NewClient(ctx, config.Logger, c.createOutboundConnection, &c.padding, config.IdleSessionCheckInterval, config.IdleSessionTimeout, config.MinIdleSession, config.DisableReuse)
+	metadata := util.Version
+	if config.ClientMetadata != nil {
+		metadata = *config.ClientMetadata
+	}
+	c.sessionClient = session.NewClientWithMetadata(ctx, config.Logger, c.createOutboundConnection, &c.padding, config.IdleSessionCheckInterval, config.IdleSessionTimeout, config.MinIdleSession, config.DisableReuse, metadata)
 	return c, nil
 }
 

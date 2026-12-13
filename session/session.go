@@ -39,14 +39,16 @@ type Session struct {
 	padding   *atomic.TypedValue[*padding.PaddingFactory]
 	logger    logger.Logger
 
-	peerVersion byte
+	peerVersion atomic.Uint32
 
 	// client
-	isClient    bool
-	sendPadding bool
-	buffering   bool
-	buffer      []byte
-	pktCounter  atomic.Uint32
+	clientMetadata string
+	onStreamClose  func()
+	isClient       bool
+	sendPadding    bool
+	buffering      bool
+	buffer         []byte
+	pktCounter     atomic.Uint32
 
 	// server
 	onNewStream func(stream *Stream)
@@ -54,11 +56,12 @@ type Session struct {
 
 func NewClientSession(conn net.Conn, _padding *atomic.TypedValue[*padding.PaddingFactory], logger logger.Logger) *Session {
 	s := &Session{
-		conn:        conn,
-		isClient:    true,
-		sendPadding: true,
-		padding:     _padding,
-		logger:      logger,
+		conn:           conn,
+		isClient:       true,
+		clientMetadata: util.Version,
+		sendPadding:    true,
+		padding:        _padding,
+		logger:         logger,
 	}
 	s.die = make(chan struct{})
 	s.streams = make(map[uint32]*Stream)
@@ -85,12 +88,13 @@ func (s *Session) Run() {
 
 	settings := util.StringMap{
 		"v":           "2",
-		"client":      util.Version,
+		"client":      s.clientMetadata,
 		"padding-md5": s.padding.Load().Md5,
 	}
 	f := newFrame(cmdSettings, 0)
 	f.data = settings.ToBytes()
 	s.buffering = true
+	s.buffer = make([]byte, 0, len(f.data)+2*headerOverHeadSize+32)
 	s.writeControlFrame(f)
 
 	go s.recvLoop()
@@ -115,6 +119,12 @@ func (s *Session) Close() error {
 		once = true
 	})
 	if once {
+		s.synDoneLock.Lock()
+		if s.synDone != nil {
+			s.synDone()
+			s.synDone = nil
+		}
+		s.synDoneLock.Unlock()
 		if s.dieHook != nil {
 			s.dieHook()
 			s.dieHook = nil
@@ -123,7 +133,7 @@ func (s *Session) Close() error {
 		for _, stream := range s.streams {
 			stream.closeLocally()
 		}
-		s.streams = make(map[uint32]*Stream)
+		clear(s.streams)
 		s.streamLock.Unlock()
 		return s.conn.Close()
 	} else {
@@ -139,8 +149,9 @@ func (s *Session) OpenStream() (*Stream, error) {
 
 	sid := s.streamId.Add(1)
 	stream := newStream(sid, s)
+	stream.dieHook = s.onStreamClose
 
-	if sid >= 2 && s.peerVersion >= 2 {
+	if sid >= 2 && s.peerVersion.Load() >= 2 {
 		s.synDoneLock.Lock()
 		if s.synDone != nil {
 			s.synDone()
@@ -155,7 +166,11 @@ func (s *Session) OpenStream() (*Stream, error) {
 		return nil, err
 	}
 
-	s.buffering = false // proxy Write it's SocksAddr to flush the buffer
+	if sid == 1 {
+		s.connLock.Lock()
+		s.buffering = false
+		s.connLock.Unlock()
+	}
 
 	s.streamLock.Lock()
 	defer s.streamLock.Unlock()
@@ -189,7 +204,8 @@ func (s *Session) recvLoop() error {
 			switch hdr.Cmd() {
 			case cmdPSH:
 				if hdr.Length() > 0 {
-					buffer := buf.Get(int(hdr.Length()))
+					scratch := getFrameBuffer(int(hdr.Length()))
+					buffer := scratch.data[:hdr.Length()]
 					if _, err := io.ReadFull(s.conn, buffer); err == nil {
 						s.streamLock.RLock()
 						stream, ok := s.streams[sid]
@@ -197,9 +213,9 @@ func (s *Session) recvLoop() error {
 						if ok {
 							stream.pipeW.Write(buffer)
 						}
-						buf.Put(buffer)
+						scratch.release()
 					} else {
-						buf.Put(buffer)
+						scratch.release()
 						return err
 					}
 				}
@@ -284,7 +300,7 @@ func (s *Session) recvLoop() error {
 						}
 						// check client's version
 						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 2 {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(byte(v)))
 							// send cmdServerSettings
 							f := newFrame(cmdServerSettings, 0)
 							f.data = util.StringMap{
@@ -345,7 +361,7 @@ func (s *Session) recvLoop() error {
 						// check server's version
 						m := util.StringMapFromBytes(buffer)
 						if v, err := strconv.Atoi(m["v"]); err == nil {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(byte(v)))
 						}
 					}
 					buf.Put(buffer)
@@ -383,37 +399,15 @@ func (s *Session) writeDataFrame(sid uint32, data []byte) (int, error) {
 	if dataLen == 0 {
 		return 0, nil
 	}
-	if dataLen <= maxFrameDataLen {
-		buffer := buf.NewSize(dataLen + headerOverHeadSize)
-		buffer.WriteByte(cmdPSH)
-		binary.BigEndian.PutUint32(buffer.Extend(4), sid)
-		binary.BigEndian.PutUint16(buffer.Extend(2), uint16(dataLen))
-		buffer.Write(data)
-		_, err := s.writeConn(buffer.Bytes())
-		buffer.Release()
-		if err != nil {
-			return 0, err
-		}
-		return dataLen, nil
+	buffer := getFrameBuffer(dataLen)
+	defer buffer.release()
+	n := 0
+	for len(data) > 0 {
+		chunk := min(len(data), maxFrameDataLen)
+		n += encodeFrame(buffer.data[n:], cmdPSH, sid, data[:chunk])
+		data = data[chunk:]
 	}
-
-	frameCount := (dataLen + maxFrameDataLen - 1) / maxFrameDataLen
-	buffer := buf.NewSize(dataLen + frameCount*headerOverHeadSize)
-	defer buffer.Release()
-
-	for written := 0; written < dataLen; {
-		chunk := dataLen - written
-		if chunk > maxFrameDataLen {
-			chunk = maxFrameDataLen
-		}
-		buffer.WriteByte(cmdPSH)
-		binary.BigEndian.PutUint32(buffer.Extend(4), sid)
-		binary.BigEndian.PutUint16(buffer.Extend(2), uint16(chunk))
-		buffer.Write(data[written : written+chunk])
-		written += chunk
-	}
-
-	if _, err := s.writeConn(buffer.Bytes()); err != nil {
+	if _, err := s.writeConn(buffer.data[:n]); err != nil {
 		return 0, err
 	}
 	return dataLen, nil
@@ -422,16 +416,12 @@ func (s *Session) writeDataFrame(sid uint32, data []byte) (int, error) {
 func (s *Session) writeControlFrame(frame frame) (int, error) {
 	dataLen := len(frame.data)
 
-	buffer := buf.NewSize(dataLen + headerOverHeadSize)
-	buffer.WriteByte(frame.cmd)
-	binary.BigEndian.PutUint32(buffer.Extend(4), frame.sid)
-	binary.BigEndian.PutUint16(buffer.Extend(2), uint16(dataLen))
-	buffer.Write(frame.data)
-
+	buffer := getFrameBuffer(max(dataLen, 1))
+	n := encodeFrame(buffer.data, frame.cmd, frame.sid, frame.data)
 	s.conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
 
-	_, err := s.writeConn(buffer.Bytes())
-	buffer.Release()
+	_, err := s.writeConn(buffer.data[:n])
+	buffer.release()
 	if err != nil {
 		s.Close()
 		return 0, err
@@ -447,10 +437,10 @@ func (s *Session) writeConn(b []byte) (n int, err error) {
 	defer s.connLock.Unlock()
 
 	if s.buffering {
-		s.buffer = slices.Concat(s.buffer, b)
+		s.buffer = append(s.buffer, b...)
 		return len(b), nil
 	} else if len(s.buffer) > 0 {
-		b = slices.Concat(s.buffer, b)
+		b = append(s.buffer, b...)
 		s.buffer = nil
 	}
 

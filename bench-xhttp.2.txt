@@ -1,0 +1,50 @@
+goos: linux
+goarch: amd64
+pkg: github.com/anytls/sing-anytls
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkTLS/Cold-4      	     321	   1859381 ns/op	   0.07 MB/s	         1.000 dials/op	   85890 B/op	     915 allocs/op
+BenchmarkTLS/Reuse-4     	    8626	     67807 ns/op	   1.89 MB/s	         0 dials/op	    2397 B/op	      34 allocs/op
+BenchmarkTLS/Echo1K-4    	   18276	     32459 ns/op	  63.10 MB/s	         0 dials/op	      48 B/op	       2 allocs/op
+BenchmarkTLS/Echo64K-4   	    3714	    150659 ns/op	 869.99 MB/s	         0 dials/op	     270 B/op	       9 allocs/op
+BenchmarkTLSParallel-4   	   32841	     16239 ns/op	 126.11 MB/s	        16.00 dials	    2461 B/op	      34 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/anytls/sing-anytls
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkTLS/Cold-4      	     321	   1876572 ns/op	   0.07 MB/s	         1.000 dials/op	   86201 B/op	     916 allocs/op
+BenchmarkTLS/Reuse-4     	    7986	     68449 ns/op	   1.87 MB/s	         0 dials/op	    2418 B/op	      34 allocs/op
+BenchmarkTLS/Echo1K-4    	   19266	     31221 ns/op	  65.60 MB/s	         0 dials/op	      48 B/op	       2 allocs/op
+BenchmarkTLS/Echo64K-4   	    3945	    154098 ns/op	 850.57 MB/s	         0 dials/op	     284 B/op	       9 allocs/op
+BenchmarkTLSParallel-4   	   34155	     16201 ns/op	 126.41 MB/s	        16.00 dials	    2456 B/op	      34 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/anytls/sing-anytls
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkTLS/Cold-4      	     320	   1854421 ns/op	   0.07 MB/s	         1.000 dials/op	   85569 B/op	     915 allocs/op
+BenchmarkTLS/Reuse-4     	    8566	     67533 ns/op	   1.90 MB/s	         0 dials/op	    2398 B/op	      34 allocs/op
+BenchmarkTLS/Echo1K-4    	   18210	     32277 ns/op	  63.45 MB/s	         0 dials/op	      48 B/op	       2 allocs/op
+BenchmarkTLS/Echo64K-4   	    3969	    155620 ns/op	 842.26 MB/s	         0 dials/op	     265 B/op	       9 allocs/op
+BenchmarkTLSParallel-4   	   36511	     16117 ns/op	 127.07 MB/s	        16.00 dials	    2453 B/op	      34 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/anytls/sing-anytls
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkTLS/Cold-4      	     321	   1866246 ns/op	   0.07 MB/s	         1.000 dials/op	   85944 B/op	     915 allocs/op
+BenchmarkTLS/Reuse-4     	    7832	     67790 ns/op	   1.89 MB/s	         0 dials/op	    2412 B/op	      34 allocs/op
+BenchmarkTLS/Echo1K-4    	   18876	     32549 ns/op	  62.92 MB/s	         0 dials/op	      48 B/op	       2 allocs/op
+BenchmarkTLS/Echo64K-4   	    3747	    160011 ns/op	 819.14 MB/s	         0 dials/op	     266 B/op	       9 allocs/op
+BenchmarkTLSParallel-4   	   36058	     15879 ns/op	 128.97 MB/s	        16.00 dials	    2451 B/op	      34 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/anytls/sing-anytls
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkTLS/Cold-4      	     302	   2092004 ns/op	   0.06 MB/s	         1.000 dials/op	   85768 B/op	     915 allocs/op
+BenchmarkTLS/Reuse-4     	    7938	     76068 ns/op	   1.68 MB/s	         0 dials/op	    2415 B/op	      35 allocs/op
+BenchmarkTLS/Echo1K-4    	   17545	     31916 ns/op	  64.17 MB/s	         0 dials/op	      48 B/op	       2 allocs/op
+BenchmarkTLS/Echo64K-4   	    3778	    152479 ns/op	 859.61 MB/s	         0 dials/op	     317 B/op	       9 allocs/op
+BenchmarkTLSParallel-4   	   31804	     16611 ns/op	 123.30 MB/s	        16.00 dials	    2462 B/op	      34 allocs/op
+PASS

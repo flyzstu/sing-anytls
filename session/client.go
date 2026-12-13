@@ -35,6 +35,7 @@ type Client struct {
 	idleSessionTimeout time.Duration
 	minIdleSession     int
 	disableReuse       bool
+	clientMetadata     string
 
 	logger logger.Logger
 }
@@ -43,7 +44,16 @@ func NewClient(ctx context.Context, logger logger.Logger, dialOut util.DialOutFu
 	_padding *atomic.TypedValue[*padding.PaddingFactory], idleSessionCheckInterval, idleSessionTimeout time.Duration, minIdleSession int,
 	disableReuse bool,
 ) *Client {
+	return NewClientWithMetadata(ctx, logger, dialOut, _padding, idleSessionCheckInterval, idleSessionTimeout, minIdleSession, disableReuse, util.Version)
+}
+
+// NewClientWithMetadata sets the client field before the first settings frame.
+func NewClientWithMetadata(ctx context.Context, logger logger.Logger, dialOut util.DialOutFunc,
+	_padding *atomic.TypedValue[*padding.PaddingFactory], idleSessionCheckInterval, idleSessionTimeout time.Duration, minIdleSession int,
+	disableReuse bool, metadata string,
+) *Client {
 	c := &Client{
+		clientMetadata:     metadata,
 		sessions:           make(map[uint64]*Session),
 		dialOut:            dialOut,
 		padding:            _padding,
@@ -62,13 +72,14 @@ func NewClient(ctx context.Context, logger logger.Logger, dialOut util.DialOutFu
 	c.idleSession = skiplist.NewSkipList[uint64, *Session]()
 	if !c.disableReuse {
 		go func() {
+			ticker := time.NewTicker(idleSessionCheckInterval)
+			defer ticker.Stop()
 			for {
-				time.Sleep(idleSessionCheckInterval)
-				c.idleCleanup()
 				select {
 				case <-c.die.Done():
 					return
-				default:
+				case <-ticker.C:
+					c.idleCleanup()
 				}
 			}
 		}()
@@ -102,28 +113,24 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 		return nil, fmt.Errorf("failed to create stream: %w", err)
 	}
 
-	stream.dieHook = func() {
-		// If Session is not closed, put this Stream to pool
-		if !session.IsClosed() {
-			if c.disableReuse {
-				session.Close()
-				return
-			}
-
-			select {
-			case <-c.die.Done():
-				// Now client has been closed
-				session.Close()
-			default:
-				c.idleSessionLock.Lock()
-				session.idleSince = time.Now()
-				c.idleSession.Insert(math.MaxUint64-session.seq, session)
-				c.idleSessionLock.Unlock()
-			}
-		}
-	}
-
 	return stream, nil
+}
+
+// A session belongs to exactly one checked-out stream at a time.
+func (c *Client) putIdleSession(session *Session) {
+	if session.IsClosed() {
+		return
+	}
+	if c.disableReuse || c.die.Err() != nil {
+		session.Close()
+		return
+	}
+	c.idleSessionLock.Lock()
+	defer c.idleSessionLock.Unlock()
+	if !session.IsClosed() {
+		session.idleSince = time.Now()
+		c.idleSession.Insert(math.MaxUint64-session.seq, session)
+	}
 }
 
 func (c *Client) getIdleSession() (idle *Session) {
@@ -144,6 +151,8 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	}
 
 	session := NewClientSession(underlying, c.padding, c.logger)
+	session.clientMetadata = c.clientMetadata
+	session.onStreamClose = func() { c.putIdleSession(session) }
 	session.seq = c.sessionCounter.Add(1)
 	session.dieHook = func() {
 		if !c.disableReuse {
@@ -158,6 +167,11 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	}
 
 	c.sessionsLock.Lock()
+	if c.die.Err() != nil {
+		c.sessionsLock.Unlock()
+		underlying.Close()
+		return nil, io.ErrClosedPipe
+	}
 	c.sessions[session.seq] = session
 	c.sessionsLock.Unlock()
 

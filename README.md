@@ -17,6 +17,11 @@ on an idle machine and compare against [the baseline](BASELINE.md).
 Repeat both revisions on the same machine before drawing conclusions.
 
 For updates, fetch upstream tags, merge the selected upstream revision
-on a branch and recheck the public API and the session internals used by
+on a branch and recheck the public API used by
 xhttp-box. Run the compatibility tests in both consumer modules before
 updating their version pins. Preserve existing tags and baseline samples.
+
+See [v0.0.13-xhttp.2 measurements](PERFORMANCE.md) for paired samples.
+ClientConfig.ClientMetadata now accepts an optional string pointer. A nil
+pointer retains the upstream client identifier. A pointer to an empty
+string preserves the xhttp-box default.
