@@ -93,6 +93,10 @@ func (c *Client) createOutboundConnection(ctx context.Context) (net.Conn, error)
 	return conn, nil
 }
 
+func (h *Client) Reset() {
+	h.sessionClient.Reset()
+}
+
 func (h *Client) Close() error {
 	return h.sessionClient.Close()
 }

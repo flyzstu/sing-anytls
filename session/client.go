@@ -36,6 +36,7 @@ type Client struct {
 	minIdleSession     int
 	disableReuse       bool
 	clientMetadata     string
+	epoch              atomic.Uint64
 
 	logger logger.Logger
 }
@@ -126,11 +127,14 @@ func (c *Client) putIdleSession(session *Session) {
 		return
 	}
 	c.idleSessionLock.Lock()
-	defer c.idleSessionLock.Unlock()
-	if !session.IsClosed() {
-		session.idleSince = time.Now()
-		c.idleSession.Insert(math.MaxUint64-session.seq, session)
+	if session.epoch != c.epoch.Load() || session.IsClosed() {
+		c.idleSessionLock.Unlock()
+		session.Close()
+		return
 	}
+	session.idleSince = time.Now()
+	c.idleSession.Insert(math.MaxUint64-session.seq, session)
+	c.idleSessionLock.Unlock()
 }
 
 func (c *Client) getIdleSession() (idle *Session) {
@@ -152,6 +156,7 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 
 	session := NewClientSession(underlying, c.padding, c.logger)
 	session.clientMetadata = c.clientMetadata
+	session.epoch = c.epoch.Load()
 	session.onStreamClose = func() { c.putIdleSession(session) }
 	session.seq = c.sessionCounter.Add(1)
 	session.dieHook = func() {
@@ -177,6 +182,29 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 
 	session.Run()
 	return session, nil
+}
+
+func (c *Client) Reset() {
+	if c.die.Err() != nil {
+		return
+	}
+
+	c.idleSessionLock.Lock()
+	c.epoch.Add(1)
+	c.idleSession = skiplist.NewSkipList[uint64, *Session]()
+	c.idleSessionLock.Unlock()
+
+	c.sessionsLock.Lock()
+	sessionToClose := make([]*Session, 0, len(c.sessions))
+	for _, session := range c.sessions {
+		sessionToClose = append(sessionToClose, session)
+	}
+	c.sessions = make(map[uint64]*Session)
+	c.sessionsLock.Unlock()
+
+	for _, session := range sessionToClose {
+		_ = session.Close()
+	}
 }
 
 func (c *Client) Close() error {

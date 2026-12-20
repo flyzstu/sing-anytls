@@ -43,6 +43,7 @@ type Session struct {
 
 	// client
 	clientMetadata string
+	epoch          uint64
 	onStreamClose  func()
 	isClient       bool
 	sendPadding    bool
@@ -392,7 +393,10 @@ func (s *Session) streamClosed(sid uint32) error {
 // multiple frames and sends the whole frame sequence in one writeConn call.
 // That keeps one Stream.Write contiguous relative to other stream/control
 // frame writes.
-const maxFrameDataLen = 0xFFFF
+const (
+	maxFrameDataLen          = 0xFFFF
+	controlFrameWriteTimeout = 5 * time.Second
+)
 
 func (s *Session) writeDataFrame(sid uint32, data []byte) (int, error) {
 	dataLen := len(data)
@@ -407,7 +411,7 @@ func (s *Session) writeDataFrame(sid uint32, data []byte) (int, error) {
 		n += encodeFrame(buffer.data[n:], cmdPSH, sid, data[:chunk])
 		data = data[chunk:]
 	}
-	if _, err := s.writeConn(buffer.data[:n]); err != nil {
+	if _, err := s.writeConn(buffer.data[:n], false); err != nil {
 		return 0, err
 	}
 	return dataLen, nil
@@ -418,23 +422,30 @@ func (s *Session) writeControlFrame(frame frame) (int, error) {
 
 	buffer := getFrameBuffer(max(dataLen, 1))
 	n := encodeFrame(buffer.data, frame.cmd, frame.sid, frame.data)
-	s.conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
 
-	_, err := s.writeConn(buffer.data[:n])
+	_, err := s.writeConn(buffer.data[:n], true)
 	buffer.release()
 	if err != nil {
 		s.Close()
 		return 0, err
 	}
 
-	s.conn.SetWriteDeadline(time.Time{})
-
 	return dataLen, nil
 }
 
-func (s *Session) writeConn(b []byte) (n int, err error) {
+func (s *Session) writeConn(b []byte, control bool) (n int, err error) {
 	s.connLock.Lock()
 	defer s.connLock.Unlock()
+
+	if control {
+		err = s.conn.SetWriteDeadline(time.Now().Add(controlFrameWriteTimeout))
+		if err != nil {
+			return 0, err
+		}
+		defer func() {
+			_ = s.conn.SetWriteDeadline(time.Time{})
+		}()
+	}
 
 	if s.buffering {
 		s.buffer = append(s.buffer, b...)

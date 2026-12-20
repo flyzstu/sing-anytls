@@ -106,6 +106,116 @@ func TestWriteDataFrameWritesSplitFramesContiguously(t *testing.T) {
 	}
 }
 
+func TestControlFrameDeadlineProtectedByConnLock(t *testing.T) {
+	conn := newDeadlineBlockingConn()
+	sess := &Session{conn: conn, sendPadding: false}
+	dataDone := make(chan error, 1)
+	go func() {
+		_, err := sess.writeDataFrame(1, []byte("data"))
+		dataDone <- err
+	}()
+	select {
+	case <-conn.firstWriteStarted:
+	case <-time.After(time.Second):
+		t.Fatal("data write did not start")
+	}
+	controlDone := make(chan error, 1)
+	go func() {
+		_, err := sess.writeControlFrame(newFrame(cmdHeartRequest, 0))
+		controlDone <- err
+	}()
+	select {
+	case <-conn.deadlineSet:
+		t.Fatal("control frame set write deadline while data frame held conn lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if deadline := conn.currentDeadline(); !deadline.IsZero() {
+		t.Fatalf("data write observed control deadline: %v", deadline)
+	}
+	close(conn.releaseFirstWrite)
+	if err := <-dataDone; err != nil {
+		t.Fatalf("writeDataFrame: %v", err)
+	}
+	select {
+	case err := <-controlDone:
+		if err != nil {
+			t.Fatalf("writeControlFrame: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("control frame write did not finish")
+	}
+	observed := conn.observedDeadlines()
+	if len(observed) != 2 {
+		t.Fatalf("observed %d writes, want 2", len(observed))
+	}
+	if !observed[0].IsZero() {
+		t.Fatalf("data write deadline = %v, want zero", observed[0])
+	}
+	if observed[1].IsZero() {
+		t.Fatal("control write did not set a write deadline")
+	}
+	if deadline := conn.currentDeadline(); !deadline.IsZero() {
+		t.Fatalf("write deadline not cleared: %v", deadline)
+	}
+}
+
+type deadlineBlockingConn struct {
+	net.Conn
+	mu                sync.Mutex
+	deadline          time.Time
+	writes            int
+	observed          []time.Time
+	firstWriteStarted chan struct{}
+	releaseFirstWrite chan struct{}
+	deadlineSet       chan struct{}
+}
+
+func newDeadlineBlockingConn() *deadlineBlockingConn {
+	return &deadlineBlockingConn{
+		firstWriteStarted: make(chan struct{}),
+		releaseFirstWrite: make(chan struct{}),
+		deadlineSet:       make(chan struct{}, 4),
+	}
+}
+
+func (c *deadlineBlockingConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	index := c.writes
+	c.writes++
+	c.mu.Unlock()
+	if index == 0 {
+		close(c.firstWriteStarted)
+		<-c.releaseFirstWrite
+	}
+	c.mu.Lock()
+	c.observed = append(c.observed, c.deadline)
+	c.mu.Unlock()
+	return len(b), nil
+}
+
+func (c *deadlineBlockingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	select {
+	case c.deadlineSet <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *deadlineBlockingConn) currentDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline
+}
+
+func (c *deadlineBlockingConn) observedDeadlines() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.observed...)
+}
+
 type recordingConn struct {
 	net.Conn
 	writes [][]byte

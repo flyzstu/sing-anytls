@@ -34,6 +34,10 @@ type fixture struct {
 }
 
 func loopback(t testing.TB, cold bool) *fixture {
+	return loopbackWithMinIdle(t, cold, 0)
+}
+
+func loopbackWithMinIdle(t testing.TB, cold bool, minIdleSession int) *fixture {
 	t.Helper()
 	// Reuse Go's loopback test certificate, with normal hostname verification.
 	seed := httptest.NewTLSServer(nil)
@@ -72,7 +76,7 @@ func loopback(t testing.TB, cold bool) *fixture {
 	}()
 	f := new(fixture)
 	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
-	f.client, err = anytls.NewClient(ctx, anytls.ClientConfig{Password: password, Logger: logger.NOP(), DisableReuse: cold, DialOut: func(ctx context.Context) (net.Conn, error) {
+	f.client, err = anytls.NewClient(ctx, anytls.ClientConfig{Password: password, Logger: logger.NOP(), DisableReuse: cold, MinIdleSession: minIdleSession, DialOut: func(ctx context.Context) (net.Conn, error) {
 		c, err := dialer.DialContext(ctx, "tcp4", ln.Addr().String())
 		if err == nil {
 			f.dials.Add(1)
@@ -144,6 +148,80 @@ func TestTLSReuse(t *testing.T) {
 		t.Fatalf("idle pool missed: %d -> %d", peak, n)
 	}
 	t.Logf("16 overlapping streams used %d TLS connections", peak)
+}
+
+func TestTLSReset(t *testing.T) {
+	f := loopback(t, false)
+	c := f.open(t)
+	if err := exchange(c, []byte("ping"), make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if n := f.dials.Load(); n != 1 {
+		t.Fatalf("initial dials: %d", n)
+	}
+	f.client.Reset()
+	c = f.open(t)
+	if err := exchange(c, []byte("ping"), make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if n := f.dials.Load(); n != 2 {
+		t.Fatalf("dials after Reset: %d, want 2", n)
+	}
+}
+
+func TestTLSResetMinIdleSession(t *testing.T) {
+	f := loopbackWithMinIdle(t, false, 2)
+	c := f.open(t)
+	if err := exchange(c, []byte("ping"), make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	f.client.Reset()
+	c = f.open(t)
+	if err := exchange(c, []byte("ping"), make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if n := f.dials.Load(); n != 2 {
+		t.Fatalf("dials after Reset with MinIdleSession: %d, want 2", n)
+	}
+}
+
+func TestTLSResetConcurrent(t *testing.T) {
+	f := loopback(t, false)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 8 {
+				c, err := f.client.CreateProxy(context.Background(), M.ParseSocksaddr("echo.invalid:443"))
+				if err != nil {
+					continue
+				}
+				if _, err = c.Write([]byte("ping")); err == nil {
+					_, _ = io.ReadFull(c, make([]byte, 4))
+				}
+				c.Close()
+			}
+		}()
+	}
+	for range 10 {
+		f.client.Reset()
+		time.Sleep(time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Reset concurrent deadlock")
+	}
 }
 
 func BenchmarkTLS(b *testing.B) {
